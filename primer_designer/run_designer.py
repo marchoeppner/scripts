@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 import argparse
+import os
 import tempfile
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from functools import partial
 from pathlib import Path
+
 import primer3
+
 from anchor_designer import discover_conserved_anchors
 from insilico_pcr import evaluate_primer_pair
 from midori_utils import RANK_ORDER, filter_and_subsample, run_mafft
@@ -30,17 +35,14 @@ def build_primer_cocktail(results: list, max_pairs: int = 3) -> list:
         for cand in remaining:
             new_cov = len(cand["amplified_taxids"] - covered_so_far)
             new_res = len(cand["resolved_sp_taxids"] - resolved_so_far)
-            # Prioritize new taxonomic coverage, breaking ties with new species resolution
             gain_score = (new_cov * 2) + new_res
             if gain_score <= 0:
                 continue
 
-            # Check cross-dimer compatibility against primers already in the cocktail
             dimer_ok = True
             for existing in cocktail:
                 for p_new in (cand["fwd_seq"], cand["rev_seq"]):
                     for p_old in (existing["fwd_seq"], existing["rev_seq"]):
-                        # Strip ambiguity codes to representative bases for quick dimer screen
                         clean_new = p_new.translate(str.maketrans("RYSWKMBDHVN", "ACAGACAAAAC"))
                         clean_old = p_old.translate(str.maketrans("RYSWKMBDHVN", "ACAGACAAAAC"))
                         if primer3.calc_heterodimer(clean_new, clean_old, **thermo_kwargs).dg < -10500:
@@ -69,6 +71,12 @@ def build_primer_cocktail(results: list, max_pairs: int = 3) -> list:
     return cocktail
 
 
+def _eval_worker(cand: dict, eval_records: list, rank: str, min_amp: int, max_amp: int, max_mm: int):
+    return evaluate_primer_pair(
+        cand["fwd"], cand["rev"], eval_records, rank, min_amp, max_amp, max_mm=max_mm
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description="Self-Calibrating Amplicon Primer Designer")
     parser.add_argument("--fasta", required=True, type=Path, help="Input MIDORI2 FASTA file")
@@ -78,8 +86,10 @@ def main():
     parser.add_argument("--max-amp", type=int, default=250, help="Max amplicon length (including primers)")
     parser.add_argument("--max-deg", type=int, default=None, help="Optional max degeneracy override (default: auto)")
     parser.add_argument("--max-mm", type=int, default=3, help="Max mismatches allowed outside 3' clamp")
-    parser.add_argument("--threads", type=int, default=-1, help="CPU threads for MAFFT (-1 = all)")
+    parser.add_argument("--threads", type=int, default=-1, help="CPU threads (-1 = all)")
     args = parser.parse_args()
+
+    workers = os.cpu_count() if args.threads == -1 else max(1, args.threads)
 
     with tempfile.TemporaryDirectory() as tmp:
         work_dir = Path(tmp)
@@ -87,9 +97,19 @@ def main():
         all_records, by_taxid, centroids_fa = filter_and_subsample(
             args.fasta, args.clade_taxid, args.rank, max_seqs_per_taxid=2, work_dir=work_dir
         )
-        print(f"      Found {len(all_records)} sequences across {len(by_taxid)} unique {args.rank} TaxIDs.")
+        print(f"      Found {len(all_records)} unique sequences across {len(by_taxid)} unique {args.rank} TaxIDs.")
 
-        print("[2/4] Aligning representative centroids with MAFFT (--adjustdirection)...")
+        # Cap evaluation dataset to 1 longest sequence per TaxID when clade has >10,000 TaxIDs
+        if len(by_taxid) > 10000:
+            eval_records = [
+                max(entries, key=lambda x: len(x[-1]))
+                for entries in by_taxid.values()
+            ]
+            print(f"      Large clade detected: benchmarking in silico PCR across {len(eval_records)} representative TaxID sequences.")
+        else:
+            eval_records = all_records
+
+        print("[2/4] Aligning representative centroids with MAFFT...")
         aligned_fa = run_mafft(centroids_fa, work_dir, threads=args.threads)
 
         print("[3/4] Auto-calibrating conserved primer anchors and pairing across layout...")
@@ -97,14 +117,25 @@ def main():
             aligned_fa, args.rank, args.min_amp, args.max_amp, user_max_deg=args.max_deg
         )
 
-        print(f"[4/4] Running in silico PCR on top {len(candidate_pairs)} distinct primer regions...")
-        results = []
-        for cand in candidate_pairs:
-            eval_res = evaluate_primer_pair(
-                cand["fwd"], cand["rev"], all_records, args.rank, args.min_amp, args.max_amp, max_mm=args.max_mm
-            )
-            if eval_res:
-                results.append(eval_res)
+        print(f"[4/4] Running parallel in silico PCR on {len(candidate_pairs)} primer regions ({workers} workers)...")
+        results = list()
+        worker_fn = partial(
+            _eval_worker,
+            eval_records=eval_records,
+            rank=args.rank,
+            min_amp=args.min_amp,
+            max_amp=args.max_amp,
+            max_mm=args.max_mm,
+        )
+
+        with ProcessPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(worker_fn, cand) for cand in candidate_pairs]
+            for done_idx, fut in enumerate(as_completed(futures), 1):
+                eval_res = fut.result()
+                if eval_res:
+                    results.append(eval_res)
+                if done_idx % 5 == 0 or done_idx == len(candidate_pairs):
+                    print(f"      Completed {done_idx}/{len(candidate_pairs)} candidate regions...")
 
         results.sort(key=lambda x: (x["span_cov_pct"], x["gen_res_pct"], x["sp_res_pct"]), reverse=True)
 

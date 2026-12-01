@@ -109,11 +109,12 @@ def discover_conserved_anchors(
             entropies[col] = -np.sum(probs * np.log2(probs))
 
     n_unique_taxa = len(set(taxids))
-    base_max_deg = user_max_deg if user_max_deg is not None else (128 if n_unique_taxa > 300 else 32)
+    auto_cap = 512 if n_unique_taxa > 5000 else (128 if n_unique_taxa > 300 else 32)
+    base_max_deg = user_max_deg if user_max_deg is not None else auto_cap
     calibration_tiers = [
-        {"min_freq": 0.08, "max_deg": base_max_deg, "max_entropy": 0.85},
-        {"min_freq": 0.05, "max_deg": max(base_max_deg, 128), "max_entropy": 1.05},
-        {"min_freq": 0.04, "max_deg": max(base_max_deg, 256), "max_entropy": 1.25},
+        {"min_freq": 0.12, "max_deg": base_max_deg, "max_entropy": 1.15},
+        {"min_freq": 0.08, "max_deg": max(base_max_deg, 256), "max_entropy": 1.35},
+        {"min_freq": 0.05, "max_deg": max(base_max_deg, 512), "max_entropy": 1.55},
     ]
 
     primer_lengths = [18, 20, 21, 22, 24]
