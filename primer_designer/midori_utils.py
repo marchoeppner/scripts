@@ -70,10 +70,11 @@ def filter_and_subsample(
         raise ValueError(f"No valid sequences found for TaxID {target_clade_taxid}")
 
     lengths = np.array([len(seq) for _, _, _, seq in all_records])
-    l50 = float(np.median(lengths))
-    min_msa_len = max(200, int(0.85 * l50))
-    max_msa_len = int(1.15 * l50)
-    print(f"      Auto-calibrated MSA gene length window: {min_msa_len}-{max_msa_len} bp (Median={int(l50)} bp)")
+    # Use 90th percentile (L90) so abundant ~530 bp Sanger fragments don't exclude full-length ~1,600 bp 16S genes
+    l90 = float(np.percentile(lengths, 90))
+    min_msa_len = max(200, int(0.80 * l90))
+    max_msa_len = int(1.20 * l90)
+    print(f"      Auto-calibrated MSA gene length window: {min_msa_len}-{max_msa_len} bp (L90={int(l90)} bp)")
 
     subsampled_fasta = work_dir / "subsampled.fa"
     written = 0
@@ -139,7 +140,8 @@ def run_mafft(input_fasta: Path, work_dir: Path, threads: int = -1) -> Path:
         subprocess.run(
             [
                 "mafft", "--thread", str(threads),
-                "--retree", "1", "--maxiterate", "0",
+                "--adjustdirection",
+                "--retree", "2", "--maxiterate", "2",
                 "--quiet", str(input_fasta)
             ],
             stdout=out,

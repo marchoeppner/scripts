@@ -16,7 +16,7 @@ A self-calibrating Python proof-of-principle tool that automatically discovers, 
   * Overall and span-eligible taxonomic coverage (`AllCov%`, `SpanCov%`)
   * Multi-rank taxonomic resolution (`SpRes%`, `GenRes%`, `FamRes%`)
 * **Greedy Set-Cover Primer Cocktails:** Identifies optimal combinations of up to 3 cross-dimer-compatible primer pairs to maximize cumulative taxonomic coverage and resolution.
-* **Standard TSV & FASTA Exports:** Writes full ranked primer pair tables, multiplex cocktail summaries, and top candidate sequences in FASTA format for downstream benchmarking (e.g., with [BarBeQuE](https://github.com)).
+* **Downstream Benchmarking Exports:** Automatically generates full ranked TSV tables, FASTA primer pairs, multiplex cocktail summaries, and ready-to-run [BarBeQuE](https://github.com) samplesheets.
 
 ---
 
@@ -77,15 +77,16 @@ python run_designer.py \
 | `--max-deg` | `None` *(auto)* | Optional override for maximum combinatorial primer degeneracy (e.g., `128`, `512`). |
 | `--max-mm` | `3` | Maximum mismatches allowed per primer during *in silico* PCR (strictly outside the 2-bp 3' clamp). |
 | `--out-prefix` | `primer_results` | Output file prefix for exported TSV and FASTA files. |
-| `--top-n` | `25` | Number of top-ranked primer pairs written to `<out-prefix>_primers.fasta`. |
+| `--top-n` | `25` | Number of top-ranked primer pairs written to `<out-prefix>_primers.fasta` and `<out-prefix>_barbeque.tsv`. |
 | `--threads` | `-1` | Number of CPU threads used for `MAFFT` and parallel *in silico* PCR (`-1` uses all available cores). |
 
 ---
 
 ## Output
 
-In addition to printing summary tables to standard output, the script exports three files using `--out-prefix`:
+In addition to printing summary tables to standard output, the script exports four files using `--out-prefix`:
 
 1. **`<out-prefix>_pairs.tsv`:** Tab-separated table of all validated primer pairs ranked by span coverage and taxonomic resolution (`rank`, `pair_id`, `fwd_seq`, `rev_seq`, `fwd_len`, `rev_len`, `fwd_deg`, `rev_deg`, `fwd_tm`, `rev_tm`, `mean_amp_len`, `all_cov_pct`, `span_cov_pct`, `sp_res_pct`, `gen_res_pct`, `fam_res_pct`).
-2. **`<out-prefix>_primers.fasta`:** Paired forward (`>pair_001_F`) and reverse (`>pair_001_R`) primer sequences in FASTA format for the top `--top-n` pairs, annotated with $T_m$, degeneracy, coverage, and species resolution.
-3. **`<out-prefix>_cocktail.tsv`:** Summary of up to 3 complementary primer pairs selected via greedy set-cover to maximize cumulative clade coverage (`cum_cov_pct`) and species resolution (`cum_sp_res_pct`).
+2. **`<out-prefix>_barbeque.tsv`:** Ready-to-use samplesheet for [BarBeQuE](https://github.com) (`primer`, `fwd`, `rev`, `min`, `max`) for the top `--top-n` pairs, with `min` and `max` automatically adjusted to reflect insert lengths after removing forward and reverse primer binding sites.
+3. **`<out-prefix>_primers.fasta`:** Paired forward (`>pair_001_F`) and reverse (`>pair_001_R`) primer sequences in FASTA format for the top `--top-n` pairs, annotated with $T_m$, degeneracy, coverage, and species resolution.
+4. **`<out-prefix>_cocktail.tsv`:** Summary of up to 3 complementary primer pairs selected via greedy set-cover to maximize cumulative clade coverage (`cum_cov_pct`) and species resolution (`cum_sp_res_pct`).

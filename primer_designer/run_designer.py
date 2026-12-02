@@ -5,12 +5,21 @@ import tempfile
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from functools import partial
 from pathlib import Path
-
+import math
 import primer3
-
 from anchor_designer import discover_conserved_anchors
-from insilico_pcr import evaluate_primer_pair
+from insilico_pcr import evaluate_primer_pair, prewarm_seq_cache
 from midori_utils import RANK_ORDER, filter_and_subsample, run_mafft
+
+
+_WORKER_EVAL_RECORDS = []
+
+
+def _rank_score(x: dict) -> float:
+            # Equal priority on species coverage (AllCov%) and species resolution (SpRes%),
+            # with a slight penalty for high combinatorial primer degeneracy
+            deg_penalty = 0.5 * math.log2(max(1, x["fwd_deg"] * x["rev_deg"]))
+            return (1.2 * x["all_cov_pct"]) + (1.0 * x["sp_res_pct"]) + (0.2 * x["gen_res_pct"]) - deg_penalty
 
 
 def build_primer_cocktail(results: list, max_pairs: int = 3) -> list:
@@ -153,10 +162,16 @@ def write_outputs(
         print(f"  - Cocktail TSV        : {cocktail_tsv}")
 
 
-def _eval_worker(cand: dict, eval_records: list, rank: str, min_amp: int, max_amp: int, max_mm: int):
+def _init_worker(eval_records: list) -> None:
+    global _WORKER_EVAL_RECORDS
+    _WORKER_EVAL_RECORDS = eval_records
+
+
+def _eval_worker(cand: dict, rank: str, min_amp: int, max_amp: int, max_mm: int):
     return evaluate_primer_pair(
-        cand["fwd"], cand["rev"], eval_records, rank, min_amp, max_amp, max_mm=max_mm
+        cand["fwd"], cand["rev"], _WORKER_EVAL_RECORDS, rank, min_amp, max_amp, max_mm=max_mm
     )
+
 
 def main():
     parser = argparse.ArgumentParser(description="Self-Calibrating Amplicon Primer Designer")
@@ -215,26 +230,34 @@ def main():
         )
 
         print(f"[4/4] Running parallel in silico PCR on {len(candidate_pairs)} primer regions ({workers} workers)...")
+        prewarm_seq_cache(eval_records)
         results = list()
         worker_fn = partial(
             _eval_worker,
-            eval_records=eval_records,
             rank=args.rank,
             min_amp=args.min_amp,
             max_amp=args.max_amp,
             max_mm=args.max_mm,
         )
 
-        with ProcessPoolExecutor(max_workers=workers) as executor:
-            futures = [executor.submit(worker_fn, cand) for cand in candidate_pairs]
-            for done_idx, fut in enumerate(as_completed(futures), 1):
-                eval_res = fut.result()
+        with ProcessPoolExecutor(
+            max_workers=workers,
+            initializer=_init_worker,
+            initargs=(eval_records,),
+        ) as executor:
+            for done_idx, eval_res in enumerate(executor.map(worker_fn, candidate_pairs, chunksize=25), 1):
                 if eval_res:
                     results.append(eval_res)
-                if done_idx % 25 == 0 or done_idx == len(candidate_pairs):
+                if done_idx % 100 == 0 or done_idx == len(candidate_pairs):
                     print(f"      Completed {done_idx}/{len(candidate_pairs)} candidate regions...")
 
-        results.sort(key=lambda x: (x["span_cov_pct"], x["gen_res_pct"], x["sp_res_pct"]), reverse=True)
+
+        def _rank_score(x: dict) -> float:
+            deg_penalty = 0.5 * math.log2(max(1, x["fwd_deg"] * x["rev_deg"]))
+            return (1.2 * x["all_cov_pct"]) + (1.0 * x["sp_res_pct"]) + (0.2 * x["gen_res_pct"]) - deg_penalty
+
+
+        results.sort(key=_rank_score, reverse=True)
 
         print(f"\nTop Validated Primer Pairs ({len(results)} valid):\n")
         header = (

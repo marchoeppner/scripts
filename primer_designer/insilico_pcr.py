@@ -20,8 +20,9 @@ for _ch, _bases in IUPAC_REV.items():
         _mask |= 8
     _ASCII_TO_BIT[ord(_ch)] = _mask
 
-# Cache encoded bit arrays keyed by FASTA accession ID (safe across GC / workers)
+# Global caches inherited copy-on-write by forked workers on Linux/macOS
 _SEQ_BIT_CACHE: dict[str, np.ndarray] = {}
+_FWD_HIT_CACHE: dict[tuple, list[tuple]] = {}
 
 
 def revcomp(seq: str) -> str:
@@ -34,9 +35,16 @@ def encode_iupac_bits(seq: str) -> np.ndarray:
     return _ASCII_TO_BIT[np.minimum(raw, 127)]
 
 
-def build_clamp_regex(iupac_seq: str, clamp_len: int = 2) -> re.Pattern:
-    """Compile a fast C-level regex matching ONLY the 3' clamp bases."""
-    clamp_part = iupac_seq[-clamp_len:]
+def prewarm_seq_cache(all_records: list) -> None:
+    """Pre-encode all FASTA sequences once in the main process before spawning workers."""
+    for acc, _, _, seq in all_records:
+        if acc not in _SEQ_BIT_CACHE:
+            _SEQ_BIT_CACHE[acc] = encode_iupac_bits(seq)
+
+
+def build_clamp_regex(iupac_seq: str, clamp_len: int = 1, is_reverse: bool = False) -> re.Pattern:
+    """Compile a fast C-level regex matching ONLY the biological 3' clamp bases."""
+    clamp_part = iupac_seq[:clamp_len] if is_reverse else iupac_seq[-clamp_len:]
     clamp_regex = "".join(
         f"[{''.join(sorted(IUPAC_REV[ch]))}]" if len(IUPAC_REV[ch]) > 1 else ch
         for ch in clamp_part
@@ -46,36 +54,80 @@ def build_clamp_regex(iupac_seq: str, clamp_len: int = 2) -> re.Pattern:
 
 def match_primer_fast(
     clamp_regex: re.Pattern,
-    prefix_bits: np.ndarray,
+    body_bits: np.ndarray,
     seq: str,
     seq_bits: np.ndarray,
     p_len: int,
     max_mm: int = 3,
-    clamp_len: int = 2,
+    clamp_len: int = 1,
+    is_reverse: bool = False,
     search_start: int = 0,
     search_end: int = None,
 ) -> int:
     """
-    Jump directly to 3'-clamp hits via C-regex, then check ALL IUPAC degenerate
-    variants simultaneously via a single bitwise AND across the prefix.
+    Jump directly to biological 3'-clamp hits via C-regex, then check ALL IUPAC
+    degenerate variants simultaneously via a single bitwise AND across the 5' body.
     """
     seq_len = len(seq_bits)
     if search_end is None or search_end > seq_len:
         search_end = seq_len
-    prefix_len = p_len - clamp_len
+    body_len = p_len - clamp_len
 
-    clamp_scan_start = max(0, search_start) + prefix_len
-    if clamp_scan_start >= search_end:
-        return -1
-
-    for m in clamp_regex.finditer(seq, clamp_scan_start, search_end):
-        pos = m.start() - prefix_len
-        if pos < 0 or pos + prefix_len > seq_len:
-            continue
-        win_bits = seq_bits[pos : pos + prefix_len]
-        if int(np.count_nonzero((win_bits & prefix_bits) == 0)) <= max_mm:
-            return pos
+    if is_reverse:
+        clamp_scan_start = max(0, search_start)
+        clamp_scan_end = min(search_end, seq_len - body_len)
+        if clamp_scan_start >= clamp_scan_end:
+            return -1
+        for m in clamp_regex.finditer(seq, clamp_scan_start, clamp_scan_end):
+            pos = m.start()
+            win_bits = seq_bits[pos + clamp_len : pos + p_len]
+            if len(win_bits) == body_len and int(np.count_nonzero((win_bits & body_bits) == 0)) <= max_mm:
+                return pos
+    else:
+        clamp_scan_start = max(0, search_start) + body_len
+        if clamp_scan_start >= search_end:
+            return -1
+        for m in clamp_regex.finditer(seq, clamp_scan_start, search_end):
+            pos = m.start() - body_len
+            if pos < 0 or pos + body_len > seq_len:
+                continue
+            win_bits = seq_bits[pos : pos + body_len]
+            if int(np.count_nonzero((win_bits & body_bits) == 0)) <= max_mm:
+                return pos
     return -1
+
+
+def _get_forward_hits(fwd_seq: str, all_records: list, min_amp: int, max_mm: int, clamp_len: int) -> list[tuple]:
+    """Compute and cache forward primer binding positions across all_records once per unique fwd_seq."""
+    cache_key = (fwd_seq, min_amp, max_mm, clamp_len)
+    if cache_key in _FWD_HIT_CACHE:
+        return _FWD_HIT_CACHE[cache_key]
+
+    f_len = len(fwd_seq)
+    f_regex = build_clamp_regex(fwd_seq, clamp_len=clamp_len, is_reverse=False)
+    f_body_bits = encode_iupac_bits(fwd_seq[:-clamp_len])
+
+    hits = []
+    for acc, eval_taxid, rank_taxids, seq in all_records:
+        seq_len = len(seq)
+        if seq_len < min_amp:
+            continue
+        seq_bits = _SEQ_BIT_CACHE.get(acc)
+        if seq_bits is None or len(seq_bits) != seq_len:
+            seq_bits = encode_iupac_bits(seq)
+            _SEQ_BIT_CACHE[acc] = seq_bits
+
+        f_search_end = seq_len - min_amp + f_len
+        f_pos = match_primer_fast(
+            f_regex, f_body_bits, seq, seq_bits, f_len,
+            max_mm=max_mm, clamp_len=clamp_len, is_reverse=False,
+            search_start=0, search_end=f_search_end
+        )
+        if f_pos != -1:
+            hits.append((acc, eval_taxid, rank_taxids, seq, seq_bits, f_pos))
+
+    _FWD_HIT_CACHE[cache_key] = hits
+    return hits
 
 
 def evaluate_primer_pair(
@@ -96,12 +148,10 @@ def evaluate_primer_pair(
     rev_rc_seq = revcomp(rev["seq"])
     f_len = len(fwd["seq"])
     r_len = len(rev["seq"])
-    clamp_len = 2
+    clamp_len = 1
 
-    f_regex = build_clamp_regex(fwd["seq"], clamp_len=clamp_len)
-    r_regex = build_clamp_regex(rev_rc_seq, clamp_len=clamp_len)
-    f_prefix_bits = encode_iupac_bits(fwd["seq"][:-clamp_len])
-    r_prefix_bits = encode_iupac_bits(rev_rc_seq[:-clamp_len])
+    r_regex = build_clamp_regex(rev_rc_seq, clamp_len=clamp_len, is_reverse=True)
+    r_body_bits = encode_iupac_bits(rev_rc_seq[clamp_len:])
 
     all_taxids = {eval_tid for _, eval_tid, _, _ in all_records}
     span_eligible_taxids = {eval_tid for _, eval_tid, _, seq in all_records if len(seq) >= min_amp}
@@ -112,32 +162,19 @@ def evaluate_primer_pair(
     rank_to_insert_map = {rk: defaultdict(set) for rk in ["species", "genus", "family"]}
     rank_to_amp_taxa = {rk: set() for rk in ["species", "genus", "family"]}
 
-    for acc, eval_taxid, rank_taxids, seq in all_records:
+    fwd_hits = _get_forward_hits(fwd["seq"], all_records, min_amp, max_mm, clamp_len)
+
+    for acc, eval_taxid, rank_taxids, seq, seq_bits, f_pos in fwd_hits:
         seq_len = len(seq)
-        if seq_len < min_amp:
-            continue
-
-        seq_bits = _SEQ_BIT_CACHE.get(acc)
-        if seq_bits is None or len(seq_bits) != seq_len:
-            seq_bits = encode_iupac_bits(seq)
-            _SEQ_BIT_CACHE[acc] = seq_bits
-
-        f_search_end = seq_len - min_amp + f_len
-        f_pos = match_primer_fast(
-            f_regex, f_prefix_bits, seq, seq_bits, f_len,
-            max_mm=max_mm, clamp_len=clamp_len, search_start=0, search_end=f_search_end
-        )
-        if f_pos == -1:
-            continue
-
         r_search_start = f_pos + min_amp - r_len
         r_search_end = min(seq_len, f_pos + max_amp)
         if r_search_start >= r_search_end:
             continue
 
         r_pos = match_primer_fast(
-            r_regex, r_prefix_bits, seq, seq_bits, r_len,
-            max_mm=max_mm, clamp_len=clamp_len, search_start=r_search_start, search_end=r_search_end
+            r_regex, r_body_bits, seq, seq_bits, r_len,
+            max_mm=max_mm, clamp_len=clamp_len, is_reverse=True,
+            search_start=r_search_start, search_end=r_search_end
         )
         if r_pos == -1:
             continue
