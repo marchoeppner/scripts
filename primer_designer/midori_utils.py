@@ -20,10 +20,12 @@ def parse_midori_header(header: str) -> dict:
     for rank_name, idx in RANK_INDEX.items():
         if idx < len(tokens):
             tok = tokens[idx]
-            _, taxid_str = tok.rsplit("_", 1)
+            name, taxid_str = tok.rsplit("_", 1)
             taxid = int(taxid_str)
-            rank_taxids[rank_name] = taxid
-            all_taxids.add(taxid)
+            if taxid > 0 and name.lower() != "na":
+                rank_taxids[rank_name] = taxid
+                all_taxids.add(taxid)
+
 
     return {
         "acc": acc,
@@ -50,6 +52,8 @@ def filter_and_subsample(
     for rec in SeqIO.parse(fasta_path, "fasta"):
         meta = parse_midori_header(rec.id)
         if target_clade_taxid not in meta["all_taxids"]:
+            continue
+        if eval_rank not in meta["rank_taxids"]:
             continue
         seq_str = str(rec.seq).upper().replace("U", "T")
         if set(seq_str) - {"A", "C", "G", "T"}:
