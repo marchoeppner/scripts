@@ -71,11 +71,92 @@ def build_primer_cocktail(results: list, max_pairs: int = 3) -> list:
     return cocktail
 
 
+def write_outputs(
+    results: list,
+    cocktail: list,
+    out_prefix: Path,
+    min_amp: int,
+    max_amp: int,
+    top_n: int = 25,
+) -> None:
+    """Export validated primer pairs, cocktail, and BarBeQuE samplesheet to TSV and FASTA."""
+    out_prefix.parent.mkdir(parents=True, exist_ok=True)
+    pairs_tsv = Path(f"{out_prefix}_pairs.tsv")
+    primers_fa = Path(f"{out_prefix}_primers.fasta")
+    cocktail_tsv = Path(f"{out_prefix}_cocktail.tsv")
+    barbeque_tsv = Path(f"{out_prefix}_barbeque.tsv")
+
+    tsv_cols = [
+        "rank", "pair_id", "fwd_seq", "rev_seq", "fwd_len", "rev_len",
+        "fwd_deg", "rev_deg", "fwd_tm", "rev_tm", "mean_amp_len",
+        "all_cov_pct", "span_cov_pct", "sp_res_pct", "gen_res_pct", "fam_res_pct",
+    ]
+    with pairs_tsv.open("w") as fh:
+        fh.write("\t".join(tsv_cols) + "\n")
+        for idx, r in enumerate(results, 1):
+            pair_id = f"pair_{idx:03d}"
+            row = [
+                str(idx), pair_id, r["fwd_seq"], r["rev_seq"],
+                str(len(r["fwd_seq"])), str(len(r["rev_seq"])),
+                str(r["fwd_deg"]), str(r["rev_deg"]),
+                str(r["fwd_tm"]), str(r["rev_tm"]), str(r["mean_amp_len"]),
+                str(r["all_cov_pct"]), str(r["span_cov_pct"]),
+                str(r["sp_res_pct"]), str(r["gen_res_pct"]), str(r["fam_res_pct"]),
+            ]
+            fh.write("\t".join(row) + "\n")
+
+    # BarBeQuE samplesheet format: primer \t fwd \t rev \t min \t max
+    # Note: min/max in BarBeQuE reflect insert length after trimming primer binding sites
+    with barbeque_tsv.open("w") as fh:
+        fh.write("primer\tfwd\trev\tmin\tmax\n")
+        for idx, r in enumerate(results[:top_n], 1):
+            pair_id = f"{out_prefix.name}_pair_{idx:03d}"
+            primer_bp = len(r["fwd_seq"]) + len(r["rev_seq"])
+            insert_min = max(1, min_amp - primer_bp)
+            insert_max = max(insert_min, max_amp - primer_bp)
+            fh.write(f"{pair_id}\t{r['fwd_seq']}\t{r['rev_seq']}\t{insert_min}\t{insert_max}\n")
+
+    with primers_fa.open("w") as fh:
+        for idx, r in enumerate(results[:top_n], 1):
+            pair_id = f"pair_{idx:03d}"
+            fh.write(
+                f">{pair_id}_F tm={r['fwd_tm']} deg={r['fwd_deg']} "
+                f"span_cov={r['span_cov_pct']}% sp_res={r['sp_res_pct']}%\n"
+                f"{r['fwd_seq']}\n"
+            )
+            fh.write(
+                f">{pair_id}_R tm={r['rev_tm']} deg={r['rev_deg']} "
+                f"span_cov={r['span_cov_pct']}% sp_res={r['sp_res_pct']}%\n"
+                f"{r['rev_seq']}\n"
+            )
+
+    if cocktail:
+        c_cols = [
+            "step", "pair_id", "fwd_seq", "rev_seq", "mean_amp_len",
+            "pair_cov_pct", "cum_cov_pct", "cum_sp_res_pct",
+        ]
+        with cocktail_tsv.open("w") as fh:
+            fh.write("\t".join(c_cols) + "\n")
+            for idx, c in enumerate(cocktail, 1):
+                row = [
+                    str(idx), f"cocktail_{idx:02d}", c["fwd_seq"], c["rev_seq"],
+                    str(c["mean_amp_len"]), str(c["all_cov_pct"]),
+                    str(c["cum_cov_pct"]), str(c["cum_res_pct"]),
+                ]
+                fh.write("\t".join(row) + "\n")
+
+    print(f"\nSaved outputs:")
+    print(f"  - Ranked TSV table    : {pairs_tsv} ({len(results)} pairs)")
+    print(f"  - BarBeQuE samplesheet: {barbeque_tsv} (top {min(top_n, len(results))} pairs)")
+    print(f"  - Top primers FASTA   : {primers_fa} (top {min(top_n, len(results))} pairs)")
+    if cocktail:
+        print(f"  - Cocktail TSV        : {cocktail_tsv}")
+
+
 def _eval_worker(cand: dict, eval_records: list, rank: str, min_amp: int, max_amp: int, max_mm: int):
     return evaluate_primer_pair(
         cand["fwd"], cand["rev"], eval_records, rank, min_amp, max_amp, max_mm=max_mm
     )
-
 
 def main():
     parser = argparse.ArgumentParser(description="Self-Calibrating Amplicon Primer Designer")
@@ -84,10 +165,17 @@ def main():
     parser.add_argument("--rank", default="species", choices=RANK_ORDER, help="Target rank for coverage")
     parser.add_argument("--min-amp", type=int, default=100, help="Min amplicon length (including primers)")
     parser.add_argument("--max-amp", type=int, default=250, help="Max amplicon length (including primers)")
+    parser.add_argument("--min-primer-len", type=int, default=18, help="Min primer length in bp (default: 18)")
+    parser.add_argument("--max-primer-len", type=int, default=28, help="Max primer length in bp (default: 28)")
     parser.add_argument("--max-deg", type=int, default=None, help="Optional max degeneracy override (default: auto)")
     parser.add_argument("--max-mm", type=int, default=3, help="Max mismatches allowed outside 3' clamp")
+    parser.add_argument("--out-prefix", type=Path, default=Path("primer_results"), help="Output file prefix for TSV/FASTA")
+    parser.add_argument("--top-n", type=int, default=25, help="Number of top pairs to write to FASTA (default: 25)")
     parser.add_argument("--threads", type=int, default=-1, help="CPU threads (-1 = all)")
     args = parser.parse_args()
+
+    if args.min_primer_len > args.max_primer_len:
+        parser.error("--min-primer-len cannot be greater than --max-primer-len")
 
     workers = os.cpu_count() if args.threads == -1 else max(1, args.threads)
 
@@ -99,7 +187,6 @@ def main():
         )
         print(f"      Found {len(all_records)} unique sequences across {len(by_taxid)} unique {args.rank} TaxIDs.")
 
-        # Cap evaluation dataset to 1 longest sequence per TaxID when clade has >10,000 TaxIDs
         if len(by_taxid) > 10000:
             eval_records = [
                 max(entries, key=lambda x: len(x[-1]))
@@ -112,9 +199,19 @@ def main():
         print("[2/4] Aligning representative centroids with MAFFT...")
         aligned_fa = run_mafft(centroids_fa, work_dir, threads=args.threads)
 
-        print("[3/4] Auto-calibrating conserved primer anchors and pairing across layout...")
+        print(
+            f"[3/4] Auto-calibrating conserved primer anchors "
+            f"({args.min_primer_len}-{args.max_primer_len} bp) and pairing across layout..."
+        )
         candidate_pairs = discover_conserved_anchors(
-            aligned_fa, args.rank, args.min_amp, args.max_amp, user_max_deg=args.max_deg
+            aligned_fa,
+            args.rank,
+            args.min_amp,
+            args.max_amp,
+            user_max_deg=args.max_deg,
+            max_mm=args.max_mm,
+            min_primer_len=args.min_primer_len,
+            max_primer_len=args.max_primer_len,
         )
 
         print(f"[4/4] Running parallel in silico PCR on {len(candidate_pairs)} primer regions ({workers} workers)...")
@@ -134,14 +231,14 @@ def main():
                 eval_res = fut.result()
                 if eval_res:
                     results.append(eval_res)
-                if done_idx % 5 == 0 or done_idx == len(candidate_pairs):
+                if done_idx % 25 == 0 or done_idx == len(candidate_pairs):
                     print(f"      Completed {done_idx}/{len(candidate_pairs)} candidate regions...")
 
         results.sort(key=lambda x: (x["span_cov_pct"], x["gen_res_pct"], x["sp_res_pct"]), reverse=True)
 
         print(f"\nTop Validated Primer Pairs ({len(results)} valid):\n")
         header = (
-            f"{'Rank':<5} {'Forward (5->3)':<25} {'Reverse (5->3)':<25} "
+            f"{'Rank':<5} {'Forward (5->3)':<28} {'Reverse (5->3)':<28} "
             f"{'Deg(F/R)':<9} {'Tm(F/R)':<11} {'Len':<6} {'AllCov%':<8} {'SpanCov%':<9} {'SpRes%':<7} {'GenRes%':<8} {'FamRes%':<8}"
         )
         print(header)
@@ -150,7 +247,7 @@ def main():
             deg_str = f"{r['fwd_deg']}/{r['rev_deg']}"
             tm_str = f"{r['fwd_tm']}/{r['rev_tm']}"
             print(
-                f"{idx:<5} {r['fwd_seq']:<25} {r['rev_seq']:<25} {deg_str:<9} {tm_str:<11} "
+                f"{idx:<5} {r['fwd_seq']:<28} {r['rev_seq']:<28} {deg_str:<9} {tm_str:<11} "
                 f"{r['mean_amp_len']:<6} {r['all_cov_pct']:<8} {r['span_cov_pct']:<9} "
                 f"{r['sp_res_pct']:<7} {r['gen_res_pct']:<8} {r['fam_res_pct']:<8}"
             )
@@ -159,19 +256,28 @@ def main():
         if len(cocktail) > 1:
             print("\nOptimal Multiplex / Set-Cover Primer Cocktail (up to 3 pairs):\n")
             c_header = (
-                f"{'Step':<6} {'Forward (5->3)':<25} {'Reverse (5->3)':<25} "
+                f"{'Step':<6} {'Forward (5->3)':<28} {'Reverse (5->3)':<28} "
                 f"{'Len':<6} {'PairCov%':<9} {'CumCov%':<9} {'CumSpRes%':<10}"
             )
             print(c_header)
             print("-" * len(c_header))
             for idx, c in enumerate(cocktail, 1):
                 print(
-                    f"{idx:<6} {c['fwd_seq']:<25} {c['rev_seq']:<25} "
+                    f"{idx:<6} {c['fwd_seq']:<28} {c['rev_seq']:<28} "
                     f"{c['mean_amp_len']:<6} {c['all_cov_pct']:<9} "
                     f"{c['cum_cov_pct']:<9} {c['cum_res_pct']:<10}"
                 )
 
+        if results:
+            write_outputs(
+                results,
+                cocktail,
+                args.out_prefix,
+                min_amp=args.min_amp,
+                max_amp=args.max_amp,
+                top_n=args.top_n,
+            )
+
 
 if __name__ == "__main__":
     main()
-

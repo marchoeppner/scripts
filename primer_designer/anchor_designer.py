@@ -1,4 +1,5 @@
 import itertools
+import random
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -19,12 +20,67 @@ IUPAC_MAP = {
 IUPAC_REV = {v: k for k, v in IUPAC_MAP.items()}
 COMPLEMENT = str.maketrans("ACGTRYSWKMBDHVN", "TGCAYRSWMKVHDBN")
 
+BASE_TO_MASK = {
+    "A": 1, "C": 2, "G": 4, "T": 8,
+    "R": 5, "Y": 10, "S": 6, "W": 9, "K": 12, "M": 3,
+    "B": 14, "D": 13, "H": 11, "V": 7, "N": 15,
+    "-": 0,
+}
+
+
+def _sample_variants(primer_str: str, max_samples: int = 64) -> list[str]:
+    pools = [list(IUPAC_REV[ch]) for ch in primer_str]
+    total_deg = 1
+    for p in pools:
+        total_deg *= len(p)
+
+    if total_deg <= max_samples:
+        return ["".join(p) for p in itertools.product(*pools)]
+
+    at_order = {"A": 0, "T": 1, "C": 2, "G": 3}
+    gc_order = {"G": 0, "C": 1, "A": 2, "T": 3}
+    min_tm_var = "".join(sorted(p, key=lambda b: at_order[b])[0] for p in pools)
+    max_tm_var = "".join(sorted(p, key=lambda b: gc_order[b])[0] for p in pools)
+
+    rng = random.Random(42)
+    sampled = {min_tm_var, max_tm_var}
+    while len(sampled) < max_samples:
+        sampled.add("".join(rng.choice(p) for p in pools))
+    return list(sampled)
+
+
+def _compute_binding_mask(
+    sub_matrix: np.ndarray,
+    primer_str: str,
+    is_reverse: bool,
+    max_mm: int = 3,
+    clamp_len: int = 2,
+) -> np.ndarray:
+    if is_reverse:
+        rev_slice = sub_matrix[:, ::-1]
+        oriented = np.vectorize(lambda b: b.translate(COMPLEMENT))(rev_slice)
+    else:
+        oriented = sub_matrix
+
+    seq_masks = np.vectorize(lambda b: BASE_TO_MASK.get(b, 0))(oriented)
+    primer_masks = np.array([BASE_TO_MASK[ch] for ch in primer_str], dtype=np.int32)
+
+    matches = (seq_masks & primer_masks[None, :]) > 0
+    mismatches = ~matches
+
+    no_gaps = np.all(seq_masks > 0, axis=1)
+    clamp_ok = np.all(matches[:, -clamp_len:], axis=1)
+    body_mm = np.sum(mismatches[:, :-clamp_len], axis=1)
+
+    return no_gaps & clamp_ok & (body_mm <= max_mm)
+
 
 def try_design_primer_at_slice(
     sub_matrix: np.ndarray,
     is_reverse: bool,
     min_freq: float,
     max_degeneracy: int,
+    max_mm: int = 3,
     clamp_len: int = 2,
 ):
     if is_reverse:
@@ -42,16 +98,19 @@ def try_design_primer_at_slice(
     iupac_seq = []
     degeneracy = 1
     p_len = len(primer_chars)
+    three_prime_core = 12
 
     for pos, bases in enumerate(primer_chars):
         counts = Counter(bases)
         if not counts:
             return None
         total = sum(counts.values())
+
         if pos >= p_len - clamp_len:
             iupac_seq.append(counts.most_common(1)[0][0])
         else:
-            kept = frozenset(b for b, c in counts.items() if (c / total) >= min_freq)
+            pos_freq = min_freq * 1.25 if pos >= (p_len - three_prime_core) else min_freq * 0.80
+            kept = frozenset(b for b, c in counts.items() if (c / total) >= pos_freq)
             if not kept:
                 kept = frozenset([counts.most_common(1)[0][0]])
             degeneracy *= len(kept)
@@ -60,8 +119,7 @@ def try_design_primer_at_slice(
             iupac_seq.append(IUPAC_MAP[kept])
 
     primer_str = "".join(iupac_seq)
-    pools = [list(IUPAC_REV[ch]) for ch in primer_str]
-    variants = ["".join(p) for p in itertools.product(*pools)]
+    variants = _sample_variants(primer_str, max_samples=64)
 
     thermo_kwargs = {"mv_conc": 50.0, "dv_conc": 1.5, "dntp_conc": 0.2, "dna_conc": 250.0}
     tms, homodimers, hairpins = [], [], []
@@ -71,17 +129,65 @@ def try_design_primer_at_slice(
         hairpins.append(primer3.calc_hairpin(var, **thermo_kwargs).dg)
 
     mean_tm = float(np.mean(tms))
-    if not (50.0 <= mean_tm <= 67.0):
+    if not (52.0 <= mean_tm <= 70.0):
         return None
-    if min(homodimers) < -10000 or min(hairpins) < -10000:
+    if min(homodimers) < -10500 or min(hairpins) < -10500:
+        return None
+
+    bind_mask = _compute_binding_mask(
+        sub_matrix, primer_str, is_reverse=is_reverse, max_mm=max_mm, clamp_len=clamp_len
+    )
+    site_cov = float(np.mean(bind_mask))
+    if site_cov < 0.45:
         return None
 
     return {
         "seq": primer_str,
+        "length": p_len,
         "degeneracy": degeneracy,
         "mean_tm": round(mean_tm, 1),
+        "site_cov": site_cov,
+        "bind_mask": bind_mask,
         "variants": variants,
     }
+
+def _score_single_anchor(cand: dict, preferred_len: int = 26) -> float:
+    cov_score = cand["site_cov"] * 100.0
+    len_bonus = 1.15 * min(cand["length"], preferred_len)
+    tm_dist = max(0.0, 56.0 - cand["mean_tm"]) + max(0.0, cand["mean_tm"] - 67.0)
+    deg_penalty = 0.20 * np.log2(max(1, cand["degeneracy"]))
+    return cov_score + len_bonus - (0.4 * tm_dist) - deg_penalty
+
+
+def _entropy_ok_3prime_weighted(
+    entropies_slice: np.ndarray, max_entropy: float, is_reverse: bool, core_len: int = 18
+) -> bool:
+    p_len = len(entropies_slice)
+    if p_len <= core_len:
+        return float(np.mean(entropies_slice)) <= max_entropy
+
+    if is_reverse:
+        core_ent = entropies_slice[:core_len]
+        tail_ent = entropies_slice[core_len:]
+    else:
+        core_ent = entropies_slice[-core_len:]
+        tail_ent = entropies_slice[:-core_len]
+
+    return (
+        float(np.mean(core_ent)) <= max_entropy
+        and float(np.mean(tail_ent)) <= (max_entropy * 1.45)
+    )
+
+
+def _deduplicate_anchors_by_3prime(anchors: list[dict], is_reverse: bool, bin_size: int = 5) -> list[dict]:
+    best_by_bin: dict[int, tuple[float, dict]] = {}
+    for anc in anchors:
+        three_prime_coord = anc["start"] if is_reverse else anc["end"]
+        locus_bin = three_prime_coord // bin_size
+        sc = _score_single_anchor(anc)
+        if locus_bin not in best_by_bin or sc > best_by_bin[locus_bin][0]:
+            best_by_bin[locus_bin] = (sc, anc)
+    return [item[1] for item in best_by_bin.values()]
 
 
 def discover_conserved_anchors(
@@ -90,6 +196,9 @@ def discover_conserved_anchors(
     min_amp: int,
     max_amp: int,
     user_max_deg: int = None,
+    max_mm: int = 3,
+    min_primer_len: int = 18,
+    max_primer_len: int = 28,
 ):
     records = list(SeqIO.parse(aligned_fasta, "fasta"))
     taxids = [parse_midori_header(r.id)["rank_taxids"][eval_rank] for r in records]
@@ -109,52 +218,76 @@ def discover_conserved_anchors(
             entropies[col] = -np.sum(probs * np.log2(probs))
 
     n_unique_taxa = len(set(taxids))
-    auto_cap = 512 if n_unique_taxa > 5000 else (128 if n_unique_taxa > 300 else 32)
+    auto_cap = 1024 if n_unique_taxa > 5000 else (512 if n_unique_taxa > 300 else 128)
     base_max_deg = user_max_deg if user_max_deg is not None else auto_cap
+
     calibration_tiers = [
-        {"min_freq": 0.12, "max_deg": base_max_deg, "max_entropy": 1.15},
-        {"min_freq": 0.08, "max_deg": max(base_max_deg, 256), "max_entropy": 1.35},
-        {"min_freq": 0.05, "max_deg": max(base_max_deg, 512), "max_entropy": 1.55},
+        {"min_freq": 0.12, "max_deg": base_max_deg, "max_entropy": 1.25},
+        {"min_freq": 0.08, "max_deg": max(base_max_deg, 512), "max_entropy": 1.45},
+        {"min_freq": 0.05, "max_deg": max(base_max_deg, 1024), "max_entropy": 1.65},
     ]
 
-    primer_lengths = [18, 20, 21, 22, 24]
+    primer_lengths = [L for L in range(min_primer_len, max_primer_len + 1)]
     valid_pairs = []
 
     for tier_idx, tier in enumerate(calibration_tiers):
-        fwd_anchors, rev_anchors = [], []
+        raw_fwd, raw_rev = [], []
 
-        for start in range(0, aln_len - 24):
-            if np.percentile(gap_fracs[start : start + 18], 90) > 0.05 or np.max(gap_fracs[start : start + 18]) > 0.15:
+        for start in range(0, aln_len - min_primer_len):
+            if (
+                np.percentile(gap_fracs[start : start + min_primer_len], 90) > 0.05
+                or np.max(gap_fracs[start : start + min_primer_len]) > 0.15
+            ):
                 continue
 
             best_f, best_r = None, None
+            best_f_score, best_r_score = -1e9, -1e9
+
             for p_len in primer_lengths:
                 end = start + p_len
                 if end > aln_len or np.max(gap_fracs[start:end]) > 0.15:
                     continue
-                if np.mean(entropies[start:end]) > tier["max_entropy"]:
-                    continue
 
-                f_cand = try_design_primer_at_slice(
-                    aln_matrix[:, start:end], is_reverse=False,
-                    min_freq=tier["min_freq"], max_degeneracy=tier["max_deg"]
-                )
-                if f_cand and (best_f is None or abs(f_cand["mean_tm"] - 60.0) < abs(best_f["mean_tm"] - 60.0)):
-                    best_f = {**f_cand, "start": start, "end": end}
+                ent_slice = entropies[start:end]
 
-                r_cand = try_design_primer_at_slice(
-                    aln_matrix[:, start:end], is_reverse=True,
-                    min_freq=tier["min_freq"], max_degeneracy=tier["max_deg"]
-                )
-                if r_cand and (best_r is None or abs(r_cand["mean_tm"] - 60.0) < abs(best_r["mean_tm"] - 60.0)):
-                    best_r = {**r_cand, "start": start, "end": end}
+                if _entropy_ok_3prime_weighted(ent_slice, tier["max_entropy"], is_reverse=False):
+                    f_cand = try_design_primer_at_slice(
+                        aln_matrix[:, start:end],
+                        is_reverse=False,
+                        min_freq=tier["min_freq"],
+                        max_degeneracy=tier["max_deg"],
+                        max_mm=max_mm,
+                    )
+                    if f_cand:
+                        f_score = _score_single_anchor(f_cand)
+                        if f_score > best_f_score:
+                            best_f_score = f_score
+                            best_f = {**f_cand, "start": start, "end": end}
+
+                if _entropy_ok_3prime_weighted(ent_slice, tier["max_entropy"], is_reverse=True):
+                    r_cand = try_design_primer_at_slice(
+                        aln_matrix[:, start:end],
+                        is_reverse=True,
+                        min_freq=tier["min_freq"],
+                        max_degeneracy=tier["max_deg"],
+                        max_mm=max_mm,
+                    )
+                    if r_cand:
+                        r_score = _score_single_anchor(r_cand)
+                        if r_score > best_r_score:
+                            best_r_score = r_score
+                            best_r = {**r_cand, "start": start, "end": end}
 
             if best_f:
-                fwd_anchors.append(best_f)
+                raw_fwd.append(best_f)
             if best_r:
-                rev_anchors.append(best_r)
+                raw_rev.append(best_r)
+
+        fwd_anchors = _deduplicate_anchors_by_3prime(raw_fwd, is_reverse=False, bin_size=5)
+        rev_anchors = _deduplicate_anchors_by_3prime(raw_rev, is_reverse=True, bin_size=5)
 
         seen_coords = set()
+        tier_pairs = []
         for f in fwd_anchors:
             for r in rev_anchors:
                 if r["start"] <= f["end"] + 15:
@@ -162,18 +295,18 @@ def discover_conserved_anchors(
                 msa_span = r["end"] - f["start"]
                 if msa_span < min_amp * 0.8 or msa_span > max_amp * 2.5:
                     continue
-                if abs(f["mean_tm"] - r["mean_tm"]) > 5.0:
+                if abs(f["mean_tm"] - r["mean_tm"]) > 6.0:
                     continue
 
-                slice_block = aln_matrix[:, f["start"] : r["end"]]
-                ungapped_lens = [
-                    int(np.sum(slice_block[i] != "-"))
-                    for i in range(n_seqs)
-                    if np.sum(slice_block[i, : (f["end"] - f["start"])] != "-") >= len(f["seq"]) - 2
-                    and np.sum(slice_block[i, -(r["end"] - r["start"]) :] != "-") >= len(r["seq"]) - 2
-                ]
-                if not ungapped_lens:
+                joint_bind = f["bind_mask"] & r["bind_mask"]
+                est_cov = float(np.mean(joint_bind))
+                if est_cov < 0.35:
                     continue
+
+                slice_block = aln_matrix[joint_bind, f["start"] : r["end"]]
+                if slice_block.shape[0] == 0:
+                    continue
+                ungapped_lens = np.sum(slice_block != "-", axis=1)
                 med_amp_len = float(np.median(ungapped_lens))
                 if not (min_amp <= med_amp_len <= max_amp):
                     continue
@@ -181,40 +314,49 @@ def discover_conserved_anchors(
                 core_slice = aln_matrix[:, f["end"] : r["start"]]
                 taxid_to_haps = defaultdict(set)
                 all_haps = set()
-                for row_idx in range(n_seqs):
+                for row_idx in np.where(joint_bind)[0]:
                     hap = "".join(core_slice[row_idx]).replace("-", "")
                     if len(hap) >= 15:
                         taxid_to_haps[taxids[row_idx]].add(hap)
                         all_haps.add(hap)
 
                 res_ratio = len(all_haps) / max(1, len(taxid_to_haps))
-                deg_penalty = 0.05 * np.log2(f["degeneracy"] * r["degeneracy"])
-                pair_score = res_ratio - deg_penalty
+                deg_penalty = 0.02 * np.log2(max(1, f["degeneracy"] * r["degeneracy"]))
+                pair_score = (2.5 * est_cov) + res_ratio - deg_penalty
 
                 coord_key = (f["seq"], r["seq"])
                 if coord_key not in seen_coords:
                     seen_coords.add(coord_key)
-                    valid_pairs.append({
+                    f_clean = {k: v for k, v in f.items() if k != "bind_mask"}
+                    r_clean = {k: v for k, v in r.items() if k != "bind_mask"}
+                    tier_pairs.append({
                         "score": pair_score,
-                        "fwd": f,
-                        "rev": r,
+                        "est_cov": round(est_cov * 100.0, 1),
+                        "fwd": f_clean,
+                        "rev": r_clean,
                         "med_amp_len": med_amp_len,
                     })
 
-        if len(valid_pairs) >= 15:
-            print(f"      Auto-calibrated at Tier {tier_idx + 1} (min_freq={tier['min_freq']}, max_deg={tier['max_deg']}): found {len(valid_pairs)} candidate pairs.")
+        tier_pairs.sort(key=lambda x: x["score"], reverse=True)
+        valid_pairs = tier_pairs
+
+        top_cov = valid_pairs[0]["est_cov"] if valid_pairs else 0.0
+        if len(valid_pairs) >= 15 and top_cov >= 75.0:
+            print(
+                f"      Auto-calibrated at Tier {tier_idx + 1} "
+                f"(min_freq={tier['min_freq']}, max_deg={tier['max_deg']}): "
+                f"found {len(valid_pairs)} distinct locus pairs (top alignment coverage: {top_cov}%)."
+            )
             break
         elif tier_idx < len(calibration_tiers) - 1:
-            print(f"      Tier {tier_idx + 1} yielded {len(valid_pairs)} pairs; relaxing thresholds...")
+            print(
+                f"      Tier {tier_idx + 1} yielded {len(valid_pairs)} pairs "
+                f"(top alignment coverage: {top_cov}%). Escalating to Tier {tier_idx + 2}..."
+            )
+        else:
+            print(
+                f"      Completed Tier {tier_idx + 1} (max sensitivity): "
+                f"found {len(valid_pairs)} distinct locus pairs (top alignment coverage: {top_cov}%)."
+            )
 
-    valid_pairs.sort(key=lambda x: x["score"], reverse=True)
-    diverse_pairs, used_regions = [], []
-    for p in valid_pairs:
-        region = (p["fwd"]["start"] // 15, p["rev"]["start"] // 15)
-        if region not in used_regions:
-            used_regions.append(region)
-            diverse_pairs.append(p)
-        if len(diverse_pairs) >= 25:
-            break
-
-    return diverse_pairs
+    return valid_pairs
