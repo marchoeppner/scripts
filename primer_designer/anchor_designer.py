@@ -83,16 +83,23 @@ def try_design_primer_at_slice(
     max_mm: int = 3,
     clamp_len: int = 1,
 ):
+    n_rows = sub_matrix.shape[0]
+    col_gap_fracs = np.sum(sub_matrix == "-", axis=0) / n_rows
+    keep_cols = col_gap_fracs <= 0.50
+    if np.sum(keep_cols) < 18:
+        return None
+    clean_matrix = sub_matrix[:, keep_cols]
+
     if is_reverse:
-        rev_cols = sub_matrix[:, ::-1]
+        rev_cols = clean_matrix[:, ::-1]
         primer_chars = [
             [b.translate(COMPLEMENT) for b in rev_cols[:, col_idx] if b in "ACGT"]
             for col_idx in range(rev_cols.shape[1])
         ]
     else:
         primer_chars = [
-            [b for b in sub_matrix[:, col_idx] if b in "ACGT"]
-            for col_idx in range(sub_matrix.shape[1])
+            [b for b in clean_matrix[:, col_idx] if b in "ACGT"]
+            for col_idx in range(clean_matrix.shape[1])
         ]
 
     iupac_seq = []
@@ -115,12 +122,18 @@ def try_design_primer_at_slice(
                 kept = frozenset([counts.most_common(1)[0][0]])
             if pos >= (p_len - 8) and len(kept) > 2:
                 kept = frozenset(b for b, _ in counts.most_common(2))
+            if degeneracy * len(kept) > max_degeneracy:
+                kept = frozenset([counts.most_common(1)[0][0]])
             degeneracy *= len(kept)
-            if degeneracy > max_degeneracy:
-                return None
             iupac_seq.append(IUPAC_MAP[kept])
 
     primer_str = "".join(iupac_seq)
+
+    if "N" in primer_str or sum(ch in "HBDV" for ch in primer_str) > 2:
+        return None
+    if any(b * 6 in primer_str for b in "ACGT") or sum(ch in "ATW" for ch in primer_str) / p_len > 0.65:
+        return None
+
     variants = _sample_variants(primer_str, max_samples=64)
 
     thermo_kwargs = {"mv_conc": 50.0, "dv_conc": 1.5, "dntp_conc": 0.2, "dna_conc": 250.0}
@@ -131,15 +144,20 @@ def try_design_primer_at_slice(
         hairpins.append(primer3.calc_hairpin(var, **thermo_kwargs).dg)
 
     mean_tm = float(np.mean(tms))
-    if not (48.0 <= mean_tm <= 70.0):
+    if not (45.0 <= mean_tm <= 70.0):
+        return None
+    if (max(tms) - min(tms)) > 9.0:
         return None
     if min(homodimers) < -10500 or min(hairpins) < -10500:
         return None
 
     bind_mask = _compute_binding_mask(
-        sub_matrix, primer_str, is_reverse=is_reverse, max_mm=max_mm, clamp_len=clamp_len
+        clean_matrix, primer_str, is_reverse=is_reverse, max_mm=max_mm, clamp_len=clamp_len
     )
-    site_cov = float(np.mean(bind_mask))
+    spanning_rows = np.sum(clean_matrix != "-", axis=1) >= (p_len // 2)
+    if np.sum(spanning_rows) < 15:
+        return None
+    site_cov = float(np.mean(bind_mask[spanning_rows]))
     if site_cov < 0.45:
         return None
 
@@ -150,8 +168,10 @@ def try_design_primer_at_slice(
         "mean_tm": round(mean_tm, 1),
         "site_cov": site_cov,
         "bind_mask": bind_mask,
+        "span_mask": spanning_rows,
         "variants": variants,
     }
+
 
 def _score_single_anchor(cand: dict, preferred_len: int = 21) -> float:
     cov_score = cand["site_cov"] * 100.0
@@ -162,7 +182,7 @@ def _score_single_anchor(cand: dict, preferred_len: int = 21) -> float:
 
 
 def _entropy_ok_3prime_weighted(
-    entropies_slice: np.ndarray, max_entropy: float, is_reverse: bool, core_len: int = 18
+    entropies_slice: np.ndarray, max_entropy: float, is_reverse: bool, core_len: int = 10
 ) -> bool:
     p_len = len(entropies_slice)
     if p_len <= core_len:
@@ -223,10 +243,16 @@ def discover_conserved_anchors(
     auto_cap = 1024 if n_unique_taxa > 5000 else (512 if n_unique_taxa > 300 else 128)
     base_max_deg = user_max_deg if user_max_deg is not None else auto_cap
 
+    valid_cols = entropies[gap_fracs <= 0.35]
+    bg_entropy = float(np.median(valid_cols)) if len(valid_cols) > 0 else 0.8
+    ent_floor = max(1.25, round(bg_entropy * 1.05, 2))
+
+    tier2_deg = user_max_deg if user_max_deg is not None else max(base_max_deg, 512)
+    tier3_deg = user_max_deg if user_max_deg is not None else max(base_max_deg, 1024)
     calibration_tiers = [
-        {"min_freq": 0.12, "max_deg": base_max_deg, "max_entropy": 1.25},
-        {"min_freq": 0.08, "max_deg": max(base_max_deg, 512), "max_entropy": 1.45},
-        {"min_freq": 0.05, "max_deg": max(base_max_deg, 1024), "max_entropy": 1.65},
+        {"min_freq": 0.12, "max_deg": base_max_deg, "max_entropy": ent_floor},
+        {"min_freq": 0.08, "max_deg": tier2_deg, "max_entropy": ent_floor + 0.25},
+        {"min_freq": 0.05, "max_deg": tier3_deg, "max_entropy": ent_floor + 0.45},
     ]
 
     primer_lengths = [L for L in range(min_primer_len, max_primer_len + 1)]
@@ -238,17 +264,14 @@ def discover_conserved_anchors(
 
         for start in range(0, aln_len - min_primer_len):
             if (
-                np.median(gap_fracs[start : start + min_primer_len]) > 0.10
-                or np.percentile(gap_fracs[start : start + min_primer_len], 80) > 0.25
+                np.median(gap_fracs[start : start + min_primer_len]) > 0.35
+                or np.percentile(gap_fracs[start : start + min_primer_len], 80) > 0.45
             ):
                 continue
 
-            best_f, best_r = None, None
-            best_f_score, best_r_score = -1e9, -1e9
-
             for p_len in primer_lengths:
                 end = start + p_len
-                if end > aln_len or np.percentile(gap_fracs[start:end], 80) > 0.25:
+                if end > aln_len or np.percentile(gap_fracs[start:end], 80) > 0.45:
                     continue
 
                 ent_slice = entropies[start:end]
@@ -263,10 +286,7 @@ def discover_conserved_anchors(
                         clamp_len=1,
                     )
                     if f_cand:
-                        f_score = _score_single_anchor(f_cand)
-                        if f_score > best_f_score:
-                            best_f_score = f_score
-                            best_f = {**f_cand, "start": start, "end": end}
+                        raw_fwd.append({**f_cand, "start": start, "end": end})
 
                 if _entropy_ok_3prime_weighted(ent_slice, tier["max_entropy"], is_reverse=True):
                     r_cand = try_design_primer_at_slice(
@@ -278,15 +298,7 @@ def discover_conserved_anchors(
                         clamp_len=1,
                     )
                     if r_cand:
-                        r_score = _score_single_anchor(r_cand)
-                        if r_score > best_r_score:
-                            best_r_score = r_score
-                            best_r = {**r_cand, "start": start, "end": end}
-
-            if best_f:
-                raw_fwd.append(best_f)
-            if best_r:
-                raw_rev.append(best_r)
+                        raw_rev.append({**r_cand, "start": start, "end": end})
 
         fwd_anchors = _deduplicate_anchors_by_3prime(raw_fwd, is_reverse=False, bin_size=5)
         rev_anchors = _deduplicate_anchors_by_3prime(raw_rev, is_reverse=True, bin_size=5)
@@ -302,8 +314,11 @@ def discover_conserved_anchors(
                 if abs(f["mean_tm"] - r["mean_tm"]) > 8.0:
                     continue
 
+                both_span = f["span_mask"] & r["span_mask"]
+                if np.sum(both_span) < 10:
+                    continue
                 joint_bind = f["bind_mask"] & r["bind_mask"]
-                est_cov = float(np.mean(joint_bind))
+                est_cov = float(np.mean(joint_bind[both_span]))
                 if est_cov < 0.35:
                     continue
 
@@ -329,8 +344,8 @@ def discover_conserved_anchors(
                 pair_score = (2.0 * est_cov) + (2.5 * res_ratio) - deg_penalty
 
                 coord_key = (f["seq"], r["seq"])
-                f_clean = {k: v for k, v in f.items() if k != "bind_mask"}
-                r_clean = {k: v for k, v in r.items() if k != "bind_mask"}
+                f_clean = {k: v for k, v in f.items() if k not in ("bind_mask", "span_mask")}
+                r_clean = {k: v for k, v in r.items() if k not in ("bind_mask", "span_mask")}
                 pair_obj = {
                     "score": pair_score,
                     "est_cov": round(est_cov * 100.0, 1),

@@ -105,7 +105,7 @@ def filter_and_subsample(
     subprocess.run(
         [
             "vsearch", "--cluster_fast", str(subsampled_fasta),
-            "--id", "0.65", "--clusters", str(clusters_prefix),
+            "--id", "0.65", "--query_cov", "0.70", "--clusters", str(clusters_prefix),
             "--maxaccepts", "1", "--maxrejects", "8", "--quiet"
         ],
         check=True,

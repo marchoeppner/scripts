@@ -97,9 +97,12 @@ def match_primer_fast(
     return -1
 
 
-def _get_forward_hits(fwd_seq: str, all_records: list, min_amp: int, max_mm: int, clamp_len: int) -> list[tuple]:
+def _get_forward_hits(
+    fwd_seq: str, all_records: list, min_amp: int, max_mm: int, clamp_len: int, cache_tag: str = "target"
+) -> list[tuple]:
     """Compute and cache forward primer binding positions across all_records once per unique fwd_seq."""
-    cache_key = (fwd_seq, min_amp, max_mm, clamp_len)
+    cache_key = (cache_tag, fwd_seq, min_amp, max_mm, clamp_len)
+
     if cache_key in _FWD_HIT_CACHE:
         return _FWD_HIT_CACHE[cache_key]
 
@@ -138,6 +141,8 @@ def evaluate_primer_pair(
     min_amp: int,
     max_amp: int,
     max_mm: int = 3,
+    clamp_len: int = 2,
+    offtarget_records: list = None,
 ):
     thermo_kwargs = {"mv_conc": 50.0, "dv_conc": 1.5, "dntp_conc": 0.2, "dna_conc": 250.0}
     fwd_rep = next(iter(fwd["variants"]))
@@ -148,7 +153,6 @@ def evaluate_primer_pair(
     rev_rc_seq = revcomp(rev["seq"])
     f_len = len(fwd["seq"])
     r_len = len(rev["seq"])
-    clamp_len = 1
 
     r_regex = build_clamp_regex(rev_rc_seq, clamp_len=clamp_len, is_reverse=True)
     r_body_bits = encode_iupac_bits(rev_rc_seq[clamp_len:])
@@ -212,6 +216,25 @@ def evaluate_primer_pair(
             sp_ambiguous.update(tset)
     sp_resolved = rank_to_amp_taxa["species"] - sp_ambiguous
 
+    offtarget_cov_pct = 0.0
+    if offtarget_records:
+        off_all_taxids = {eval_tid for _, eval_tid, _, _ in offtarget_records}
+        off_amp_taxids = set()
+        off_fwd_hits = _get_forward_hits(fwd["seq"], offtarget_records, min_amp, max_mm, clamp_len, cache_tag="offtarget")
+        for acc, eval_taxid, _, seq, seq_bits, f_pos in off_fwd_hits:
+            r_search_start = f_pos + min_amp - r_len
+            r_search_end = min(len(seq), f_pos + max_amp)
+            if r_search_start >= r_search_end:
+                continue
+            if match_primer_fast(
+                r_regex, r_body_bits, seq, seq_bits, r_len,
+                max_mm=max_mm, clamp_len=clamp_len, is_reverse=True,
+                search_start=r_search_start, search_end=r_search_end
+            ) != -1:
+                off_amp_taxids.add(eval_taxid)
+        if off_all_taxids:
+            offtarget_cov_pct = round(100.0 * len(off_amp_taxids) / len(off_all_taxids), 1)
+
     return {
         "fwd_seq": fwd["seq"],
         "rev_seq": rev["seq"],
@@ -228,4 +251,5 @@ def evaluate_primer_pair(
         "amplified_taxids": amplified_taxids,
         "resolved_sp_taxids": sp_resolved,
         "total_taxids": len(all_taxids),
+        "offtarget_cov_pct": offtarget_cov_pct
     }
