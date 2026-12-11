@@ -28,28 +28,36 @@ Epitracker::DBConnection.connect({database: db_file})
 
 schema = Epitracker::CgmlstSchema.find_by_name(options.schema)
 
-if !schema
-    warn "Not a valid schema, exiting..."
-    exit
-end
+profiles = schema.cgmlst_profiles
 
-analysis = schema.cluster_analyses.last
-if !analysis
-    warn "No analysis linked to this schema, exiting..."
-    exit
-end
-partition = schema.cgmlst_partitions.find {|cp| cp.is_default }
-if !partition
+partitions = schema.cgmlst_partitions.sort_by {|part| part.distance.to_i }
+current_analysis = schema.cluster_analyses.last
+
+if partitions.empty?
     warn "No partitions configured for this schema, exiting..."
     exit
 end
 
-xref = Epitracker::XrefAnalysisPartition.where(cluster_analysis_id: analysis.id, cgmlst_partition_id: partition.id).first
-clusters = xref.clusters
+puts "sequence\t" + partitions.map {|part| part.partition.downcase }.join("\t")
 
-puts "sequence\tgroup"
-clusters.uniq.each do |cluster|
-    cluster.cgmlst_profiles.each do |profile|
-        puts "#{profile.assembly.sample.name}\t#{cluster.name}"
+bucket = {}
+
+partitions.each do |partition|
+
+    xref_analysis_partition = Epitracker::XrefAnalysisPartition.where(cluster_analysis_id: current_analysis.id, cgmlst_partition_id: partition.id).last
+
+    profiles.each do |profile|
+        sample = profile.assembly.sample.name
+        xlink = Epitracker::XrefProfileAnalysisPartitionCluster.where(cgmlst_profile_id: profile.id, xref_analysis_partition_id: xref_analysis_partition.id).last
+        cluster = xlink.cluster
+
+        bucket.has_key?(sample) ? bucket[sample] << cluster.name : bucket[sample] = [ cluster.name ]
     end
+
+end 
+
+bucket.each do |sample, names|
+
+    puts "#{sample}\t" + names.join("\t")
+
 end

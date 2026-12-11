@@ -69,7 +69,7 @@ LOGDIR = File.join(Dir.getwd, 'logs')
 FileUtils.mkdir_p(LOGDIR)
 LOGFILE = File.join(LOGDIR, 'logs.txt')
 
-log = Logger.new("epitracker_wrapper.log", 'w+')
+log = Logger.new File.open('epitracker_wrapper.log', 'w+')
 log.level = Logger::INFO
 log.info "Starting processing #{Dir.getwd}"
 
@@ -124,12 +124,16 @@ end
 # Check if any of the existing GABI results are not yet in the database
 # ------------------------------------------------
 worksheet = []
-gabi_folders = Dir["#{DATADIR}/2*_M*/gabi_1.3.0/*/results"].map { |f| File.expand_path(f) }
+gabi_folders = Dir["#{DATADIR}/2*_*_*/gabi_1.*/*/results"].map { |f| File.expand_path(f) }
+seen = []
 
 log.info "Checking GABI result folders for new samples"
 
-gabi_folders.each do |path|
-  basename = path.split("/")[-4]
+# If we have multiple GABI folders for a run, take the latest
+gabi_folders.group_by {|f| f.split("/")[-4 ]}.each do |basename,paths|
+
+  path = paths.last
+
   samples = Dir["#{path}/samples/*"].map { |f| File.basename(f) }
   
   # Schneller und ressourcenschonender DB-Check über alle Samples gleichzeitig

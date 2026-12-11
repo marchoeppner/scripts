@@ -143,35 +143,58 @@ end
 
 ###############################
 # Dump existing nomenclature
+# for all active partitions
 ###############################
 
+partitions = schema.cgmlst_partitions
+current_analysis = schema.cluster_analyses.last
 
-partition = schema.cgmlst_partitions.find {|cp| cp.is_default }
-if !partition
+if partitions.empty?
     warn "No partitions configured for this schema, exiting..."
     exit
 end
 
-analysis = schema.cluster_analyses.last
-if !analysis
-    warn "No analysis linked to this schema, not dumping nomenclature"
-else 
-    xref = Epitracker::XrefAnalysisPartition.where(cluster_analysis_id: analysis.id, cgmlst_partition_id: partition.id).first
-    clusters = xref.clusters
+if current_analysis
+    schema = Epitracker::CgmlstSchema.find_by_name(options.schema)
 
-    if !clusters.empty?
+    profiles = schema.cgmlst_profiles
 
-        s = File.new("nomenclature.tsv", "w+")
-        s.puts "sequence\tgroup"
-        clusters.uniq.each do |cluster|
-            cluster.cgmlst_profiles.each do |profile|
-                s.puts "#{profile.assembly.sample.name}\t#{cluster.name}"
-            end
-        end
-        s.close
-        command.append("--nomenclature #{WD}/nomenclature.tsv")
+    partitions = schema.cgmlst_partitions.sort_by {|part| part.distance.to_i }
+    current_analysis = schema.cluster_analyses.last
+
+    if partitions.empty?
+        warn "No partitions configured for this schema, exiting..."
+        exit
     end
 
+    s = File.new("nomenclature.tsv", "w+")
+
+    s.puts "sequence\t" + partitions.map {|part| part.partition.downcase }.join("\t")
+
+    bucket = {}
+
+    partitions.each do |partition|
+
+        xref_analysis_partition = Epitracker::XrefAnalysisPartition.where(cluster_analysis_id: current_analysis.id, cgmlst_partition_id: partition.id).last
+
+        profiles.each do |profile|
+            sample = profile.assembly.sample.name
+            xlink = Epitracker::XrefProfileAnalysisPartitionCluster.where(cgmlst_profile_id: profile.id, xref_analysis_partition_id: xref_analysis_partition.id).last
+            cluster = xlink.cluster
+
+            bucket.has_key?(sample) ? bucket[sample] << cluster.name : bucket[sample] = [ cluster.name ]
+        end
+
+    end 
+
+    bucket.each do |sample, names|
+        s.puts "#{sample}\t" + names.join("\t")
+    end
+
+    s.close
+
+    command.append("--nomenclature #{WD}/nomenclature.tsv")
+    
 end
 
 command.append("--species #{organism.genus.downcase} --efsa --run_name Run")

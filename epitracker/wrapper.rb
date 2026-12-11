@@ -100,7 +100,7 @@ end
 # Check if any of the existing GABI results are not yet in the database
 # ------------------------------------------------
 
-gabi_folders = Dir["#{DATADIR}/2*_M*/gabi_1.3.0/*/results"].map {|f| File.expand_path(f)}
+gabi_folders = Dir["#{DATADIR}/2612*_M*/gabi_1.5.0/*/results"].map {|f| File.expand_path(f)}
 
 log.info "Checking GABI result folders for new samples"
 

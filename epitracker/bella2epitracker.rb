@@ -38,7 +38,7 @@ def get_cluster(partition, name)
   if cluster
     warn "Cluster #{name} found, adding to cache"
     @cache << cluster
-    cluster
+    return cluster
   else
     payload = {
       "cgmlst_partition_id" => partition.id,
@@ -47,8 +47,9 @@ def get_cluster(partition, name)
     cluster = Epitracker::Cluster.create(payload)
     @cache << cluster
     warn "Cluster #{name} created"
-    cluster
+    return cluster
   end
+  return nil
 end
 
 def make_cgmlst_profile(sample, schema, data_file)
